@@ -182,7 +182,7 @@ The config file is at `~/.config/aweswitch/config.json` (override with `AWESWITC
 }
 ```
 
-Profiles go under `profiles.api.<provider>`; official-login accounts (Claude Code / Codex OAuth) under `profiles.accounts.<provider>` — managed via `aweswitch account add/login/sync/remove`, never edited by hand.
+Profiles go under `profiles.api.<provider>`; official-login accounts (Claude Code / Codex OAuth, agy sign-ins) under `profiles.accounts.<provider>` — managed via `aweswitch account add/login/sync/remove`, never edited by hand.
 
 ### Provider differences
 

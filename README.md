@@ -34,7 +34,7 @@
 - **Launch mode** (`aweswitch <profile>`) — starts a new agent session with isolated env. Each session gets its own API endpoint, token, and model. Different terminals can run different profiles simultaneously. Env is frozen at launch time.
 - **Write mode** (`aweswitch apply <profile>`) — makes a profile the agent's persistent default: Claude env into `~/.claude/settings.json`, Codex provider+model into `~/.codex/config.toml`, OpenCode provider+models into `~/.config/opencode/opencode.json`, and zcode providers+models into `~/.zcode/v2/config.json`. A bare `aweswitch apply` bulk-syncs every OpenCode and zcode profile; `--opencode` / `--zcode` narrow the bulk to one agent. Claude and Codex keep one active default at a time.
 
-It is intentionally small. Today it supports Claude Code, Codex, OpenCode, and zcode profiles, plus official-login accounts (Claude Code / Codex OAuth).
+It is intentionally small. Today it supports Claude Code, Codex, OpenCode, and zcode profiles, plus official-login accounts (Claude Code / Codex OAuth, agy sign-ins).
 
 ## Quick Start
 
@@ -411,7 +411,7 @@ See [aweshelf Integration](#aweshelf-integration) for details.
 
 #### Run multiple official accounts side by side
 
-Official-login accounts (OAuth) are saved as accounts and launched through a private per-account config dir, so several Claude Code or Codex logins run side by side without touching your global `~/.claude` or `~/.codex`. The OAuth login flow is interactive and runs in your terminal; importing the current login and syncing refreshed tokens back can go through the agent.
+Official-login accounts (OAuth) are saved as accounts and launched through a private per-account config dir, so several Claude Code, Codex or agy logins run side by side without touching your global `~/.claude`, `~/.codex` or `~/.gemini`. The OAuth login flow is interactive and runs in your terminal; importing the current login and syncing refreshed tokens back can go through the agent.
 
 You can tell your agent:
 
@@ -425,7 +425,10 @@ Import the Claude account I am currently logged in with as an account named team
 ```bash
 aweswitch account login codex work    # run codex login and capture it as account "work"
 aweswitch account add claude team-a   # import the currently logged-in claude account
+aweswitch account login agy personal  # run agy's own Google sign-in inside the account
+aweswitch account add agy personal --from ~/.gemini/antigravity-cli/antigravity-oauth-token
 aweswitch cxo-work                    # launch codex with the "work" account
+aweswitch agy-personal                # launch agy with the "personal" account
 aweswitch account sync codex work     # copy refreshed tokens back into the config
 aweswitch account remove codex work --purge
 aweswitch usage cxo-work              # show quota usage for a Codex official account
@@ -439,9 +442,11 @@ How it works:
 - Launching an account sets `CODEX_HOME` (codex) or `CLAUDE_CONFIG_DIR` + `CLAUDE_CODE_DONT_USE_KEYCHAIN=1` (claude) to a private dir under `~/.config/aweswitch/accounts/<provider>/<name>/`. Credentials are opaque blobs stored in `config.json` and masked in `show` / `config show`; the config file is chmod 600 once it contains an account.
 - The account dir is the source of truth once it exists — the CLI refreshes OAuth tokens there, and an existing credentials file is never overwritten by the stored blob. Run `aweswitch account sync` to refresh the config copy for backup/portability.
 - On macOS, Claude Code keeps its login in the Keychain by default; `account login` / launches force file-based credentials inside the account dir so accounts stay isolated. `account add` reads `~/.claude/.credentials.json` and only works when that file exists — prefer `account login` on macOS.
+- agy (the Antigravity CLI) keeps one Google sign-in per machine: in the macOS keyring, or in a file under `~/.gemini`. Two accounts therefore need two homes. An agy account launches with `HOME` pointing at a private dir under `~/.config/aweswitch/accounts/agy/<name>/`, and agy keeps its sign-in in a file there instead of the shared keyring entry — your own agy and the other accounts stay untouched. That home links your live `~/.gemini` back in (skills, plugins, MCP config) while `antigravity-cli/` — the sign-in, the conversations and the logs — stays account-local; it also links `~/.gitconfig`, `~/.ssh` and your shell setup, so agy still finds your git identity and keys. `account login agy <name>` runs agy's own Google sign-in inside that home, and `account add agy <name>` imports the sign-in agy holds right now (or `--from <path>` a sign-in file).
+- An agy account runs the stock agy binary, with agy's own system prompt and its own identity — nothing about the request changes, only where the sign-in lives. Parallel agy instances get `AGY_CLI_DISABLE_AUTO_UPDATE=true` (unless you set it yourself) so they don't update the one binary under each other.
 - Accounts are launch-only: they don't participate in `apply` mode.
 - `aweswitch usage <codex-account>` reads the Codex official account's quota usage. Only Codex official accounts expose a compatible quota API; GLM and Doubao remain dashboard-only. API-key Codex profiles are not supported.
-- Sessions are isolated per account by default: each account dir keeps its own `sessions/`, so `codex resume` only finds sessions recorded by that account. Set `"share_sessions": true` (top level of `config.json`) to pool Codex sessions across accounts. On the next launch, each Codex account's `sessions/` and `archived_sessions/` become links into a shared pool under `~/.config/aweswitch/accounts/codex/.shared/`, and existing rollout files are migrated in automatically. Any account can then resume any session — `aweswitch cxo-peng resume <id>` works for a session recorded by `cxo-heck` — and the `codex resume` picker lists every account's sessions (use `--all` to lift the cwd filter). The default Codex home joins the pool too: sessions recorded by plain `codex` or a `cx-*` api-profile launch land in `~/.codex/sessions`, which becomes a pool link on the next Codex launch, so those sessions are resumable under every account — and pooled sessions under plain codex. Turning the flag off unlinks the accounts and the default home again; files already in the pool stay there, since rollout files carry no account identity. Claude accounts are not pooled yet.
+- Sessions are isolated per account by default: each account dir keeps its own `sessions/`, so `codex resume` only finds sessions recorded by that account. Set `"share_sessions": true` (top level of `config.json`) to pool Codex sessions across accounts. On the next launch, each Codex account's `sessions/` and `archived_sessions/` become links into a shared pool under `~/.config/aweswitch/accounts/codex/.shared/`, and existing rollout files are migrated in automatically. Any account can then resume any session — `aweswitch cxo-peng resume <id>` works for a session recorded by `cxo-heck` — and the `codex resume` picker lists every account's sessions (use `--all` to lift the cwd filter). The default Codex home joins the pool too: sessions recorded by plain `codex` or a `cx-*` api-profile launch land in `~/.codex/sessions`, which becomes a pool link on the next Codex launch, so those sessions are resumable under every account — and pooled sessions under plain codex. Turning the flag off unlinks the accounts and the default home again; files already in the pool stay there, since rollout files carry no account identity. Since codex 0.16x the resume picker reads per-home sqlite DBs, so the flag also writes `sqlite_home` (the default codex home) into each account's `config.toml` — that is what actually makes the picker list every account's sessions; without it the pooled rollout files are resumable by id but invisible in the list. Claude accounts are not pooled yet.
 
 </details>
 
@@ -562,7 +567,7 @@ Resuming a session (`-s <session-id>`) restores the model that session last used
 
 ### Does aweswitch support official (OAuth) logins?
 
-Yes — Claude Code and Codex official accounts are saved via `aweswitch account login` (or `account add` to import the current login) and launched like profiles: `aweswitch <account-name>`. Each account runs in its own config dir (`CODEX_HOME` / `CLAUDE_CONFIG_DIR`), so multiple official accounts work side by side. See [Official accounts](#run-multiple-official-accounts-side-by-side).
+Yes — Claude Code and Codex official accounts are saved via `aweswitch account login` (or `account add` to import the current login) and launched like profiles: `aweswitch <account-name>`. Each account runs in its own config dir (`CODEX_HOME` / `CLAUDE_CONFIG_DIR` / `HOME`), so multiple official accounts work side by side. See [Official accounts](#run-multiple-official-accounts-side-by-side).
 
 ### Does aweswitch support Hermes?
 

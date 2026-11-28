@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import base64
 import copy
 import json
 import os
@@ -47,11 +48,38 @@ PROFILE_KINDS = ("api", "account")
 
 # Official-login accounts. Each account stores an opaque copy of the CLI's own
 # credentials file and launches through a private config dir (CODEX_HOME /
-# CLAUDE_CONFIG_DIR), so different accounts run side by side without touching
-# the user's global ~/.codex or ~/.claude.
-ACCOUNT_PROVIDERS = ("claude", "codex")
-ACCOUNT_BLOB_KEY = {"codex": "auth", "claude": "credentials"}
+# CLAUDE_CONFIG_DIR / HOME), so different accounts run side by side without
+# touching the user's global ~/.codex, ~/.claude or ~/.gemini.
+ACCOUNT_PROVIDERS = ("claude", "codex", "agy")
+ACCOUNT_BLOB_KEY = {"codex": "auth", "claude": "credentials", "agy": "token"}
 ACCOUNT_CRED_FILENAME = {"codex": "auth.json", "claude": ".credentials.json"}
+
+# agy (the Antigravity CLI) keeps ONE Google sign-in per machine: in the
+# macOS keyring, or in a file under its home. Two accounts therefore need two
+# homes. agy resolves its config root as $HOME/.gemini, and with a home of its
+# own it keeps the sign-in in a file there instead of the shared keyring
+# entry, so a private HOME is what isolates one account from another.
+AGY_CLI_DIRNAME = "antigravity-cli"
+AGY_TOKEN_FILENAME = "antigravity-oauth-token"
+AGY_KEYCHAIN_SERVICE = "gemini"
+AGY_KEYCHAIN_ACCOUNT = "antigravity"
+
+# Entries of the user's home an account's home links back, so agy keeps the
+# git identity, the ssh keys and the shell setup a private HOME would cost
+# it. A link that cannot be made is skipped: the account still runs.
+AGY_HOME_LINKS = (
+    ".gitconfig",
+    ".gitignore_global",
+    ".ssh",
+    ".netrc",
+    ".npmrc",
+    ".zshrc",
+    ".zprofile",
+    ".zshenv",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+)
 
 # Profile names are invoked as top-level commands, so these names can never
 # reach ProfileGroup's fallback launcher. Reject them when creating new
@@ -120,6 +148,31 @@ def live_credentials_path(provider):
     if provider == "codex":
         return codex_config_path().with_name("auth.json")
     return claude_settings_path().with_name(".credentials.json")
+
+
+def agy_user_home():
+    """The user's own home — where the live agy keeps its .gemini."""
+    return Path(os.environ.get("AGY_USER_HOME", "~")).expanduser()
+
+
+def agy_gemini_dir():
+    """The user's live .gemini dir (skills, plugins, CLI settings)."""
+    return Path(
+        os.environ.get("AGY_GEMINI_DIR", str(agy_user_home() / ".gemini"))
+    ).expanduser()
+
+
+def agy_token_path(home):
+    """Where agy keeps the sign-in file under a given home."""
+    return Path(home) / ".gemini" / AGY_CLI_DIRNAME / AGY_TOKEN_FILENAME
+
+
+def account_cred_path(provider, name):
+    """Where an account's live credential file lives inside its account dir."""
+    d = account_dir(provider, name)
+    if provider == "agy":
+        return agy_token_path(d)
+    return d / ACCOUNT_CRED_FILENAME[provider]
 
 
 def load_opencode_config():
@@ -2525,6 +2578,122 @@ def seed_codex_config(source, destination):
     destination.write_text("".join(filtered), encoding="utf-8")
 
 
+def _link_entry(link, target):
+    """Point LINK at TARGET; an entry that is already there is left alone."""
+    if link.is_symlink() or link.exists():
+        return
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError:
+        pass
+
+
+def seed_agy_home(home):
+    """Point an account's private home at the user's own agy setup.
+
+    agy reads its config root as $HOME/.gemini, so the account's home gets
+    a .gemini whose entries link back to the user's — except the CLI's own
+    folder, which stays account-local, so the sign-in, the conversations and
+    the logs of two accounts never meet. The home itself links the files agy
+    needs from the user's home (git identity, ssh keys, shell setup); a link
+    that cannot be made is skipped, since the account runs either way.
+    """
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(home, 0o700)
+
+    gemini = home / ".gemini"
+    gemini.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(gemini, 0o700)
+
+    src = agy_gemini_dir()
+    if src.is_dir():
+        for entry in sorted(src.iterdir()):
+            if entry.name == AGY_CLI_DIRNAME:
+                continue
+            _link_entry(gemini / entry.name, entry)
+
+    cli = gemini / AGY_CLI_DIRNAME
+    cli.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(cli, 0o700)
+    live_settings = src / AGY_CLI_DIRNAME / "settings.json"
+    if live_settings.exists():
+        _link_entry(cli / "settings.json", live_settings)
+
+    user_home = agy_user_home()
+    for name in AGY_HOME_LINKS:
+        target = user_home / name
+        if target.exists():
+            _link_entry(home / name, target)
+    return home
+
+
+def write_agy_credential(home, blob):
+    """Store an account's agy sign-in under its private home."""
+    path = agy_token_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_secret_json(path, blob)
+    return path
+
+
+def _decode_agy_stored(raw):
+    """The JSON agy stored, from go-keyring's encoding or as plain text."""
+    value = (raw or "").strip()
+    if value.startswith("go-keyring-base64:"):
+        try:
+            value = base64.b64decode(value[len("go-keyring-base64:"):]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+    elif value.startswith("go-keyring-encoded:"):
+        try:
+            value = bytes.fromhex(value[len("go-keyring-encoded:"):]).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return None
+    try:
+        data = json.loads(value)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_agy_keychain():
+    """agy's sign-in from the macOS keyring, or None when it has none."""
+    if os.name == "nt":
+        return None
+    security = shutil.which("security")
+    if not security:
+        return None
+    try:
+        result = subprocess.run(
+            [security, "find-generic-password", "-s", AGY_KEYCHAIN_SERVICE,
+             "-a", AGY_KEYCHAIN_ACCOUNT, "-w"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return _decode_agy_stored(result.stdout)
+
+
+def read_agy_live_credential():
+    """The sign-in agy holds right now: its keyring entry, or its own file."""
+    blob = read_agy_keychain()
+    if blob is not None:
+        return blob
+    path = agy_gemini_dir() / AGY_CLI_DIRNAME / AGY_TOKEN_FILENAME
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def ensure_account_dir(provider, name, blob, force=False):
     """Materialize an official account's runtime dir and return its path.
 
@@ -2535,6 +2704,14 @@ def ensure_account_dir(provider, name, blob, force=False):
     user's live files so model and MCP settings carry over.
     """
     d = account_dir(provider, name)
+    if provider == "agy":
+        # agy's account dir is a whole home: it carries the sign-in file and
+        # the CLI's own state, and links the user's setup back in.
+        seed_agy_home(d)
+        cred_path = agy_token_path(d)
+        if (force or not cred_path.exists()) and isinstance(blob, dict) and blob:
+            write_agy_credential(d, blob)
+        return d
     d.mkdir(parents=True, exist_ok=True)
     if os.name != "nt":
         os.chmod(d, 0o700)
@@ -2957,6 +3134,18 @@ def prepare_run(config, profile_name, user_args, base_env=None, claude_settings_
             # credentials inside the account dir so the snapshot round-trips.
             env["CLAUDE_CODE_DONT_USE_KEYCHAIN"] = "1"
             argv = ["claude"]
+        elif provider == "agy":
+            # agy resolves its config root as $HOME/.gemini and keeps the
+            # sign-in in a file under it, so a private home is what keeps
+            # this account off the user's own agy and off the other ones.
+            env["HOME"] = str(account_dir("agy", profile_name))
+            if os.name == "nt":
+                env["USERPROFILE"] = env["HOME"]
+            # Several agy instances run side by side, and each would update
+            # the one binary under the others. agy's own variable, and the
+            # user's own value wins.
+            env.setdefault("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            argv = ["agy"]
         else:
             die(f"official accounts are not supported for {profile_name}: {provider}")
         argv += user_args
@@ -3388,6 +3577,12 @@ def command_list(config):
                     label = profile_model_label(provider, entries[name])
                 else:
                     label = "official login"
+                    if provider == "agy":
+                        entry = entries[name]
+                        blob = entry.get(ACCOUNT_BLOB_KEY["agy"]) if isinstance(entry, dict) else None
+                        email = blob.get("id_token_email") if isinstance(blob, dict) else None
+                        if isinstance(email, str) and email.strip():
+                            label = f"official login ({email.strip()})"
                 print(f"{name}\t{provider}\t{kind}\t{label}")
 
 
@@ -3599,7 +3794,7 @@ class ProfileGroup(click.Group):
     cls=ProfileGroup,
     name="aweswitch",
     context_settings={"help_option_names": ["-h", "--help"]},
-    help="Agent profile switcher for launching isolated runtime configs.\n\nSupported providers: claude, codex, opencode, zcode. Official accounts\n(claude/codex OAuth logins) are managed with `aweswitch account` and launch\nthrough private per-account config dirs.\n\nLaunch: aweswitch <profile> [-c CATEGORY] [-t TITLE] [extra args...]\n\nApply: aweswitch apply [profiles...] writes persistent defaults into each\nagent's own config (claude settings.json / codex config.toml / opencode\nopencode.json / zcode config.json). A bare `aweswitch apply` bulk-syncs\nevery opencode and zcode profile; --opencode / --zcode narrow it to one.\n\nBookmark (requires aweshelf): -c tags the session with a category and -t sets\na custom title. A background process auto-bookmarks the session once it starts.\nInstall aweshelf: pip3 install aweshelf. If aweshelf is not installed,\n-c and -t are ignored with a warning.",
+    help="Agent profile switcher for launching isolated runtime configs.\n\nSupported providers: claude, codex, opencode, zcode. Official accounts\n(claude/codex OAuth logins, agy sign-ins) are managed with `aweswitch\naccount` and launch through private per-account config dirs.\n\nLaunch: aweswitch <profile> [-c CATEGORY] [-t TITLE] [extra args...]\n\nApply: aweswitch apply [profiles...] writes persistent defaults into each\nagent's own config (claude settings.json / codex config.toml / opencode\nopencode.json / zcode config.json). A bare `aweswitch apply` bulk-syncs\nevery opencode and zcode profile; --opencode / --zcode narrow it to one.\n\nBookmark (requires aweshelf): -c tags the session with a category and -t sets\na custom title. A background process auto-bookmarks the session once it starts.\nInstall aweshelf: pip3 install aweshelf. If aweshelf is not installed,\n-c and -t are ignored with a warning.",
 )
 @click.version_option(__version__, "-v", "--version", message="%(version)s")
 def cli():
@@ -4322,7 +4517,7 @@ def usage_command(ctx, accounts, all_codex, json_output):
 
 @cli.group(context_settings={"help_option_names": ["-h", "--help"]})
 def account():
-    """Manage official-login accounts (Claude Code / Codex OAuth).
+    """Manage official-login accounts (Claude Code / Codex OAuth / agy).
 
     Accounts launch like profiles (aweswitch <name>) but run through a
     private config dir, so several official accounts can be used side by
@@ -4330,16 +4525,30 @@ def account():
     """
 
 
-def import_account(path, provider, name):
+def import_account(path, provider, name, source=None):
     """Save an official account from the CLI's live credentials."""
     load_config(path)
-    live = live_credentials_path(provider)
-    if not live.exists():
-        die(
-            f"no live credentials found at {live}\n"
-            f"  Log in with the CLI first, or use: aweswitch account login {provider} {name}"
-        )
-    save_account(path, provider, name, read_json_object(live, "live credentials"))
+    if provider == "agy":
+        if source:
+            blob = read_json_object(Path(source).expanduser(), "agy sign-in")
+        else:
+            blob = read_agy_live_credential()
+            if blob is None:
+                die(
+                    "no agy sign-in found.\n"
+                    "  agy keeps one sign-in per machine: in the macOS keyring, or in\n"
+                    "  ~/.gemini/antigravity-cli/antigravity-oauth-token.\n"
+                    "  Sign in with agy first, or use: aweswitch account login agy <name>"
+                )
+    else:
+        live = live_credentials_path(provider)
+        if not live.exists():
+            die(
+                f"no live credentials found at {live}\n"
+                f"  Log in with the CLI first, or use: aweswitch account login {provider} {name}"
+            )
+        blob = read_json_object(live, "live credentials")
+    save_account(path, provider, name, blob)
     click.echo(f"Account '{name}' added ({provider}). Launch it with: aweswitch {name}")
 
 
@@ -4356,7 +4565,7 @@ def login_account(path, provider, name):
     if provider == "codex":
         for note in sync_default_codex_sessions(data):
             click.echo(note)
-    cred_path = d / ACCOUNT_CRED_FILENAME[provider]
+    cred_path = account_cred_path(provider, name)
     backup_path = cred_path.with_name(f".{cred_path.name}.login-backup")
     if cred_path.exists():
         if backup_path.exists():
@@ -4374,6 +4583,18 @@ def login_account(path, provider, name):
         env["CODEX_HOME"] = str(d)
         argv = ["codex", "login"]
         click.echo(f"Starting codex login for account '{name}' ...")
+    elif provider == "agy":
+        # agy prints a Google sign-in link and reads the code the page shows
+        # from stdin. Under a home of its own it keeps the sign-in in a file
+        # there, so the account never touches the user's own agy.
+        env["HOME"] = str(d)
+        if os.name == "nt":
+            env["USERPROFILE"] = str(d)
+        argv = ["agy", "acp", "--login"]
+        click.echo(
+            f"Starting agy sign-in for account '{name}' — open the link agy prints, "
+            "then paste the code it shows back here."
+        )
     else:
         env["CLAUDE_CONFIG_DIR"] = str(d)
         env["CLAUDE_CODE_DONT_USE_KEYCHAIN"] = "1"
@@ -4401,14 +4622,17 @@ def login_account(path, provider, name):
 @account.command("add")
 @click.argument("provider", type=click.Choice(ACCOUNT_PROVIDERS))
 @click.argument("name")
-def account_add_command(provider, name):
+@click.option("--from", "source", default=None, metavar="PATH",
+              help="Import the credential blob from PATH instead of the live CLI login.")
+def account_add_command(provider, name, source):
     """Save the currently logged-in official account as NAME.
 
-    Imports the CLI's live credentials (~/.codex/auth.json or
-    ~/.claude/.credentials.json). Claude Code on macOS usually keeps login
-    in the Keychain instead; use `aweswitch account login` there.
+    Imports the CLI's live credentials (~/.codex/auth.json,
+    ~/.claude/.credentials.json, or the sign-in agy holds). Claude Code on
+    macOS usually keeps login in the Keychain instead; use
+    `aweswitch account login` there.
     """
-    import_account(config_path(), provider, name)
+    import_account(config_path(), provider, name, source=source)
 
 
 @account.command("login")
@@ -4437,7 +4661,7 @@ def account_sync_command(provider, name):
     entry = kind_group(data, "account").get(provider, {}).get(name)
     if not isinstance(entry, dict):
         die(f"unknown account: {name}\nrun: aweswitch list  # view available profiles")
-    cred_path = account_dir(provider, name) / ACCOUNT_CRED_FILENAME[provider]
+    cred_path = account_cred_path(provider, name)
     if not cred_path.exists():
         die(
             f"no runtime credentials at {cred_path}\n"

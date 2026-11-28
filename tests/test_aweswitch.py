@@ -5695,6 +5695,223 @@ class AweSwitchTests(unittest.TestCase):
         self.assertEqual(parsed[0]["usage"]["credits"]["api_key"], "<redacted>")
         self.assertNotIn("access_token", json.dumps(parsed))
 
+    # --- agy (Antigravity CLI) official accounts ---------------------------
+
+    def test_prepare_agy_account_sets_private_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {"profiles": {"accounts": {"agy": {
+                "agy-work": {"token": {"token": {"access_token": "t"}}},
+            }}}}
+
+            with unittest.mock.patch.dict(os.environ, {"AWESWITCH_CONFIG": str(Path(tmp) / "config.json")}):
+                argv, env, _, account_info = aweswitch.prepare_run(config, "agy-work", ["--model", "x"], {})
+
+            self.assertEqual(argv, ["agy", "--model", "x"])
+            self.assertEqual(env["HOME"], str(Path(tmp) / "accounts" / "agy" / "agy-work"))
+            self.assertEqual(account_info["provider"], "agy")
+            self.assertEqual(account_info["blob"], {"token": {"access_token": "t"}})
+
+    def test_prepare_agy_account_keeps_the_users_own_auto_update_choice(self):
+        config = {"profiles": {"accounts": {"agy": {
+            "agy-work": {"token": {"token": {"access_token": "t"}}},
+        }}}}
+
+        _, env, _, _ = aweswitch.prepare_run(
+            config, "agy-work", [], {"PATH": "/bin", "AGY_CLI_DISABLE_AUTO_UPDATE": "false"})
+        self.assertEqual(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "false")
+
+        _, env, _, _ = aweswitch.prepare_run(config, "agy-work", [], {"PATH": "/bin"})
+        self.assertEqual(env["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+
+    def test_ensure_account_dir_materializes_agy_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            user_home = Path(tmp) / "home"
+            gemini = user_home / ".gemini"
+            (gemini / "skills").mkdir(parents=True)
+            (gemini / "settings.json").write_text("{}")
+            cli_dir = gemini / "antigravity-cli"
+            cli_dir.mkdir()
+            (cli_dir / "settings.json").write_text('{"agentMode":"accept-edits"}')
+            (user_home / ".gitconfig").write_text("[user]\n")
+            blob = {"token": {"access_token": "old"}, "id_token_email": "a@example.com"}
+            env = {"AWESWITCH_CONFIG": str(Path(tmp) / "config.json"),
+                   "AGY_USER_HOME": str(user_home),
+                   "AGY_GEMINI_DIR": str(gemini)}
+
+            with unittest.mock.patch.dict(os.environ, env):
+                d = aweswitch.ensure_account_dir("agy", "agy-a", blob)
+                cred = d / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+                self.assertEqual(json.loads(cred.read_text()), blob)
+                self.assert_settings_file_secure(cred)
+
+                # The user's setup is linked back in; the CLI's own folder is not.
+                self.assertTrue((d / ".gemini" / "skills").is_symlink())
+                self.assertEqual((d / ".gemini" / "skills").resolve(), (gemini / "skills").resolve())
+                self.assertEqual((d / ".gemini" / "settings.json").read_text(), "{}")
+                self.assertFalse((d / ".gemini" / "antigravity-cli").is_symlink())
+                self.assertTrue((d / ".gemini" / "antigravity-cli" / "settings.json").is_symlink())
+                self.assertTrue((d / ".gitconfig").is_symlink())
+
+                # A sign-in the CLI refreshed in the account dir is not clobbered.
+                refreshed = {"token": {"access_token": "new"}, "id_token_email": "a@example.com"}
+                cred.write_text(json.dumps(refreshed))
+                aweswitch.ensure_account_dir("agy", "agy-a", blob)
+                self.assertEqual(json.loads(cred.read_text()), refreshed)
+
+                aweswitch.ensure_account_dir("agy", "agy-a", blob, force=True)
+                self.assertEqual(json.loads(cred.read_text()), blob)
+
+    def test_account_add_imports_agy_signin_from_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            aweswitch.init_config(config_file)
+            source = Path(tmp) / "antigravity-oauth-token"
+            blob = {"token": {"access_token": "tok"}, "id_token_email": "a@example.com"}
+            source.write_text(json.dumps(blob))
+
+            result = CliRunner().invoke(
+                aweswitch.cli, ["account", "add", "agy", "agy-a", "--from", str(source)],
+                env={"AWESWITCH_CONFIG": str(config_file)})
+
+            self.assertEqual(result.exit_code, 0, result.output)
+            data = json.loads(config_file.read_text())
+            self.assertEqual(data["profiles"]["accounts"]["agy"]["agy-a"]["token"], blob)
+            self.assert_settings_file_secure(config_file)
+
+    def test_account_add_imports_agy_live_signin_from_gemini_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            aweswitch.init_config(config_file)
+            gemini = Path(tmp) / "gemini"
+            (gemini / "antigravity-cli").mkdir(parents=True)
+            blob = {"token": {"access_token": "tok"}, "id_token_email": "a@example.com"}
+            (gemini / "antigravity-cli" / "antigravity-oauth-token").write_text(json.dumps(blob))
+
+            with unittest.mock.patch.object(aweswitch, "read_agy_keychain", return_value=None):
+                result = CliRunner().invoke(
+                    aweswitch.cli, ["account", "add", "agy", "agy-a"],
+                    env={"AWESWITCH_CONFIG": str(config_file),
+                         "AGY_USER_HOME": str(Path(tmp) / "home"),
+                         "AGY_GEMINI_DIR": str(gemini)})
+
+            self.assertEqual(result.exit_code, 0, result.output)
+            data = json.loads(config_file.read_text())
+            self.assertEqual(data["profiles"]["accounts"]["agy"]["agy-a"]["token"], blob)
+
+    def test_account_add_imports_agy_signin_from_keychain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            aweswitch.init_config(config_file)
+            blob = {"token": {"access_token": "tok"}, "id_token_email": "a@example.com"}
+
+            with unittest.mock.patch.object(aweswitch, "read_agy_keychain", return_value=blob):
+                result = CliRunner().invoke(
+                    aweswitch.cli, ["account", "add", "agy", "agy-a"],
+                    env={"AWESWITCH_CONFIG": str(config_file)})
+
+            self.assertEqual(result.exit_code, 0, result.output)
+            data = json.loads(config_file.read_text())
+            self.assertEqual(data["profiles"]["accounts"]["agy"]["agy-a"]["token"], blob)
+
+    def test_account_add_agy_reports_missing_signin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            aweswitch.init_config(config_file)
+
+            with unittest.mock.patch.object(aweswitch, "read_agy_keychain", return_value=None):
+                result = CliRunner().invoke(
+                    aweswitch.cli, ["account", "add", "agy", "agy-a"],
+                    env={"AWESWITCH_CONFIG": str(config_file),
+                         "AGY_USER_HOME": str(Path(tmp) / "home"),
+                         "AGY_GEMINI_DIR": str(Path(tmp) / "gemini")})
+
+            self.assertNotEqual(result.exit_code, 0)
+            self.assertIn("no agy sign-in found", result.output)
+
+    @unittest.mock.patch("aweswitch.cli.subprocess.run")
+    def test_account_login_agy_captures_credentials(self, mock_run):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            aweswitch.init_config(config_file)
+            user_home = Path(tmp) / "home"
+            (user_home / ".gemini").mkdir(parents=True)
+            captured = {"token": {"access_token": "fresh"}, "id_token_email": "a@example.com"}
+
+            def fake_login(argv, env=None):
+                cred_path = (Path(env["HOME"]) / ".gemini" / "antigravity-cli"
+                             / "antigravity-oauth-token")
+                cred_path.parent.mkdir(parents=True, exist_ok=True)
+                cred_path.write_text(json.dumps(captured))
+                return unittest.mock.MagicMock(returncode=0)
+
+            mock_run.side_effect = fake_login
+
+            with unittest.mock.patch.dict(os.environ, {"AGY_USER_HOME": str(user_home)}):
+                result = CliRunner().invoke(
+                    aweswitch.cli, ["account", "login", "agy", "agy-a"],
+                    env={"AWESWITCH_CONFIG": str(config_file)})
+
+            self.assertEqual(result.exit_code, 0, result.output)
+            data = json.loads(config_file.read_text())
+            self.assertEqual(data["profiles"]["accounts"]["agy"]["agy-a"]["token"], captured)
+            self.assertEqual(mock_run.call_args.args[0], ["agy", "acp", "--login"])
+            login_env = mock_run.call_args.kwargs["env"]
+            self.assertEqual(login_env["HOME"], str(Path(tmp) / "accounts" / "agy" / "agy-a"))
+
+    def test_account_sync_agy_updates_blob_from_runtime_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            config_file.write_text(json.dumps({
+                "profiles": {"api": {}, "accounts": {"agy": {
+                    "agy-a": {"token": {"token": {"access_token": "old"}}},
+                }}},
+            }) + "\n")
+            blob = {"token": {"access_token": "new"}, "id_token_email": "a@example.com"}
+            cred = (Path(tmp) / "accounts" / "agy" / "agy-a" / ".gemini"
+                    / "antigravity-cli" / "antigravity-oauth-token")
+            cred.parent.mkdir(parents=True)
+            cred.write_text(json.dumps(blob))
+
+            result = CliRunner().invoke(
+                aweswitch.cli, ["account", "sync", "agy", "agy-a"],
+                env={"AWESWITCH_CONFIG": str(config_file)})
+
+            self.assertEqual(result.exit_code, 0, result.output)
+            data = json.loads(config_file.read_text())
+            self.assertEqual(data["profiles"]["accounts"]["agy"]["agy-a"]["token"], blob)
+
+    def test_decode_agy_stored_reads_go_keyring_encoding(self):
+        import base64
+
+        blob = {"token": {"access_token": "t"}, "id_token_email": "a@example.com"}
+        raw = "go-keyring-base64:" + base64.b64encode(json.dumps(blob).encode()).decode()
+
+        self.assertEqual(aweswitch._decode_agy_stored(raw), blob)
+        self.assertIsNone(aweswitch._decode_agy_stored("go-keyring-base64:not-base64"))
+        self.assertIsNone(aweswitch._decode_agy_stored("plain text"))
+
+    def test_list_shows_agy_account_email(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            config_file.write_text(json.dumps({
+                "profiles": {"api": {}, "accounts": {"agy": {
+                    "agy-a": {"token": {"id_token_email": "a@example.com"}},
+                }}},
+            }) + "\n")
+
+            result = CliRunner().invoke(aweswitch.cli, ["list"], env={"AWESWITCH_CONFIG": str(config_file)})
+
+            self.assertEqual(result.exit_code, 0, result.output)
+            self.assertIn("agy-a", result.output)
+            self.assertIn("a@example.com", result.output)
+
+    def test_redact_masks_agy_account_blob(self):
+        redacted = aweswitch.redact({"profiles": {"accounts": {"agy": {
+            "agy-a": {"token": {"token": {"access_token": "secret"}}},
+        }}}})
+
+        self.assertEqual(redacted["profiles"]["accounts"]["agy"]["agy-a"]["token"], "<redacted>")
+
 
 if __name__ == "__main__":
     unittest.main()
