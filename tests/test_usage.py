@@ -1,10 +1,12 @@
-"""Tests for aweswitch.usage — standard-library-only Codex OAuth quota reader."""
+"""Tests for aweswitch.usage — Codex OAuth quota reader + agy (Antigravity CLI) usage reader."""
 
 from __future__ import annotations
 
+import datetime
 import json
 import pathlib
 import socket
+import subprocess
 import sys
 import unittest
 import urllib.error
@@ -12,7 +14,14 @@ from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
-from aweswitch.usage import UsageError, fetch_codex_usage, load_codex_credentials
+from aweswitch.usage import (
+    UsageError,
+    agy_signin_state,
+    fetch_agy_usage,
+    fetch_codex_usage,
+    load_codex_credentials,
+    parse_agy_usage,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -506,6 +515,286 @@ class FetchCodexUsageTests(unittest.TestCase):
 
         self.assertEqual(result["plan"], "pro")
         self.assertEqual(result["credits"], 500)
+
+
+# ---------------------------------------------------------------------------
+# agy sign-in state
+# ---------------------------------------------------------------------------
+
+
+def _agy_token(expiry, refresh="r", access="a"):
+    """A sign-in blob shaped like agy's antigravity-oauth-token file."""
+    return {"token": {"access_token": access, "refresh_token": refresh, "expiry": expiry},
+            "auth_method": "consumer", "id_token_email": "me@example.com"}
+
+
+class AgySigninStateTests(unittest.TestCase):
+    """agy_signin_state decides whether agy may be run for an account."""
+
+    def _state(self, blob, now):
+        with mock.patch("aweswitch.usage._utcnow", return_value=now):
+            return agy_signin_state(blob)
+
+    def test_missing_blob_is_missing(self):
+        self.assertEqual(agy_signin_state(None), "missing")
+        self.assertEqual(agy_signin_state({}), "missing")
+
+    def test_fresh_access_token_is_ready(self):
+        now = datetime.datetime(2026, 11, 28, 8, 0, tzinfo=datetime.timezone.utc)
+        blob = _agy_token("2026-11-28T09:00:00+00:00")
+        self.assertEqual(self._state(blob, now), "ready")
+
+    def test_expired_access_with_refresh_is_renewable(self):
+        now = datetime.datetime(2026, 11, 28, 8, 0, tzinfo=datetime.timezone.utc)
+        blob = _agy_token("2026-11-28T07:00:00+00:00")
+        self.assertEqual(self._state(blob, now), "renewable")
+
+    def test_expired_access_without_refresh_is_dead(self):
+        now = datetime.datetime(2026, 11, 28, 8, 0, tzinfo=datetime.timezone.utc)
+        blob = _agy_token("2026-11-28T07:00:00+00:00", refresh="")
+        self.assertEqual(self._state(blob, now), "dead")
+
+    def test_expiring_within_two_minutes_is_expiring(self):
+        # A renewal that fails here opens a browser sign-in; agy is not run.
+        now = datetime.datetime(2026, 11, 28, 8, 0, tzinfo=datetime.timezone.utc)
+        blob = _agy_token("2026-11-28T08:01:30+00:00")
+        self.assertEqual(self._state(blob, now), "expiring")
+
+    def test_naive_expiry_is_treated_as_utc(self):
+        now = datetime.datetime(2026, 11, 28, 8, 0, tzinfo=datetime.timezone.utc)
+        blob = _agy_token("2026-11-28T09:00:00")
+        self.assertEqual(self._state(blob, now), "ready")
+
+    def test_unparseable_expiry_is_dead(self):
+        blob = _agy_token("not-a-date")
+        self.assertEqual(agy_signin_state(blob), "dead")
+
+    def test_missing_access_token_is_dead(self):
+        now = datetime.datetime(2026, 11, 28, 8, 0, tzinfo=datetime.timezone.utc)
+        self.assertEqual(self._state(_agy_token("2026-11-28T09:00:00+00:00", access=""), now), "dead")
+
+
+# ---------------------------------------------------------------------------
+# parse_agy_usage
+# ---------------------------------------------------------------------------
+
+
+AGY_PAYLOAD = {
+    "conversation_id": "",
+    "status": "SUCCESS",
+    "response": "Gemini Models\tWeekly Limit Remaining\t90%\t...",
+    "error": "",
+    "usage": {"input_tokens": 0, "output_tokens": 0},
+    "command": {
+        "name": "usage",
+        "data": {
+            "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+            "groups": [
+                {
+                    "name": "Gemini Models",
+                    "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon",
+                    "buckets": [
+                        {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                         "remaining_fraction": 0.9037782549858093, "reset_time": "2026-12-05T07:24:00Z"},
+                        {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                         "remaining_fraction": 0.6245421767234802, "reset_time": "2026-11-28T12:24:00Z"},
+                    ],
+                },
+                {
+                    "name": "Claude and GPT models",
+                    "description": "Models within this group: Claude Opus 5.5, GPT-OSS 120B",
+                    "buckets": [
+                        {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly",
+                         "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                        {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h",
+                         "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                    ],
+                },
+            ],
+        },
+    },
+}
+
+
+class ParseAgyUsageTests(unittest.TestCase):
+    """parse_agy_usage turns agy's JSON report into the normalized shape."""
+
+    def test_groups_and_windows(self):
+        result = parse_agy_usage(AGY_PAYLOAD)
+        self.assertEqual([g["name"] for g in result["groups"]], ["Gemini Models", "Claude and GPT models"])
+        gemini = result["groups"][0]
+        self.assertEqual(gemini["models"], "Gemini 4 Neon, Gemini 4 Carbon")
+        self.assertAlmostEqual(gemini["windows"]["weekly"]["used_percentage"], 9.62, places=2)
+        self.assertAlmostEqual(gemini["windows"]["5h"]["used_percentage"], 37.55, places=2)
+
+    def test_reset_time_is_unix(self):
+        result = parse_agy_usage(AGY_PAYLOAD)
+        weekly = result["groups"][0]["windows"]["weekly"]
+        self.assertEqual(weekly["reset_unix_timestamp"], 1796455440)
+
+    def test_epoch_reset_is_dropped_not_1970(self):
+        # A group never used reports reset_time 1970-01-01: no real reset.
+        result = parse_agy_usage(AGY_PAYLOAD)
+        third_party = result["groups"][1]["windows"]
+        self.assertNotIn("reset_unix_timestamp", third_party["weekly"])
+        self.assertNotIn("reset_unix_timestamp", third_party["5h"])
+
+    def test_window_minutes_from_window_key(self):
+        result = parse_agy_usage(AGY_PAYLOAD)
+        windows = result["groups"][0]["windows"]
+        self.assertEqual(windows["weekly"]["window_minutes"], 10080)
+        self.assertEqual(windows["5h"]["window_minutes"], 300)
+
+    def test_rejects_error_status(self):
+        with self.assertRaises(UsageError) as cm:
+            parse_agy_usage({"status": "ERROR", "error": "authentication failed or timed out"})
+        self.assertIn("Sign in again", str(cm.exception))
+
+    def test_rejects_missing_command_data(self):
+        with self.assertRaises(UsageError):
+            parse_agy_usage({"status": "SUCCESS", "command": {"name": "other", "data": {}}})
+
+
+# ---------------------------------------------------------------------------
+# fetch_agy_usage
+# ---------------------------------------------------------------------------
+
+
+class _FakePopen:
+    """Minimal stand-in for ``subprocess.Popen`` as fetch_agy_usage uses it."""
+
+    def __init__(self, returncode=0, stdout="", stderr="", argv=None, **kwargs):
+        self.returncode = returncode
+        self._stdout = stdout
+        self._stderr = stderr
+        self.argv = argv
+        self.kwargs = kwargs
+        self.pid = 4242
+        self.killed = False
+
+    def communicate(self, timeout=None):
+        if timeout is not None and self._timeout:
+            raise subprocess.TimeoutExpired(self.argv, timeout)
+        return self._stdout, self._stderr
+
+    _timeout = False
+
+
+class FetchAgyUsageTests(unittest.TestCase):
+    """fetch_agy_usage runs agy for one account and parses its JSON."""
+
+    # A sign-in agy may be run with: valid long enough not to be renewed.
+    LIVE = _agy_token("2099-01-01T00:00:00+00:00")
+
+    def _run_capturing(self, seen, **popen_kwargs):
+        def fake_run(argv, **kwargs):
+            seen["argv"] = argv
+            seen.update(kwargs)
+            return _FakePopen(argv=argv, **popen_kwargs)
+        return fake_run
+
+    def test_runs_agy_with_private_home(self):
+        seen = {}
+        result = fetch_agy_usage(
+            pathlib.Path("/acct/agy-qq"),
+            token=self.LIVE,
+            run=self._run_capturing(seen, stdout=json.dumps(AGY_PAYLOAD)),
+        )
+        self.assertEqual([g["name"] for g in result["groups"]], ["Gemini Models", "Claude and GPT models"])
+        self.assertEqual(seen["argv"], ["agy", "--output-format", "json", "-p", "/usage"])
+        self.assertEqual(seen["env"]["HOME"], "/acct/agy-qq")
+        self.assertEqual(seen["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "true")
+        self.assertEqual(seen["stdin"], subprocess.DEVNULL)
+        self.assertTrue(seen["start_new_session"])
+        self.assertEqual(seen["cwd"], "/acct/agy-qq")
+
+    def test_existing_disable_auto_update_wins(self):
+        seen = {}
+
+        def fake_run(argv, **kwargs):
+            seen["env"] = kwargs["env"]
+            return _FakePopen(argv=argv, stdout=json.dumps(AGY_PAYLOAD))
+
+        with mock.patch.dict("os.environ", {"AGY_CLI_DISABLE_AUTO_UPDATE": "false"}):
+            fetch_agy_usage(pathlib.Path("/acct/a"), token=self.LIVE, run=fake_run)
+        self.assertEqual(seen["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"], "false")
+
+    def test_skips_agy_when_signin_is_dead(self):
+        def fail_run(argv, **kwargs):
+            raise AssertionError("agy must not run for a dead sign-in")
+
+        blob = _agy_token("2020-01-01T00:00:00+00:00", refresh="")
+        with self.assertRaises(UsageError) as cm:
+            fetch_agy_usage(pathlib.Path("/acct/a"), token=blob, run=fail_run)
+        self.assertIn("Sign in again", str(cm.exception))
+
+    def test_skips_agy_when_signin_is_expiring(self):
+        def fail_run(argv, **kwargs):
+            raise AssertionError("agy must not run when a renewal could open a browser")
+
+        now = datetime.datetime(2026, 11, 28, 8, 0, tzinfo=datetime.timezone.utc)
+        blob = _agy_token("2026-11-28T08:01:00+00:00")
+        with mock.patch("aweswitch.usage._utcnow", return_value=now), self.assertRaises(UsageError) as cm:
+            fetch_agy_usage(pathlib.Path("/acct/a"), token=blob, run=fail_run)
+        self.assertIn("renew", str(cm.exception))
+
+    def test_runs_agy_when_signin_is_renewable(self):
+        def fake_run(argv, **kwargs):
+            return _FakePopen(argv=argv, stdout=json.dumps(AGY_PAYLOAD))
+
+        blob = _agy_token("2020-01-01T00:00:00+00:00")
+        fetch_agy_usage(pathlib.Path("/acct/a"), token=blob, run=fake_run)
+
+    def test_authentication_error_is_actionable(self):
+        def fake_run(argv, **kwargs):
+            return _FakePopen(
+                argv=argv,
+                returncode=1,
+                stdout=json.dumps({"status": "ERROR", "error": "authentication failed or timed out"}),
+                stderr="Error: authentication timed out.\nerror: authentication failed or timed out",
+            )
+
+        with self.assertRaises(UsageError) as cm:
+            fetch_agy_usage(pathlib.Path("/acct/a"), token=self.LIVE, run=fake_run)
+        self.assertIn("Sign in again", str(cm.exception))
+
+    def test_non_json_stdout_falls_back_to_stderr(self):
+        def fake_run(argv, **kwargs):
+            return _FakePopen(argv=argv, returncode=1, stdout="", stderr="Error: something broke\n")
+
+        with self.assertRaises(UsageError) as cm:
+            fetch_agy_usage(pathlib.Path("/acct/a"), token=self.LIVE, run=fake_run)
+        self.assertIn("something broke", str(cm.exception))
+
+    def test_timeout_kills_the_process_group_and_is_reported(self):
+        killed = []
+
+        def fake_run(argv, **kwargs):
+            proc = _FakePopen(argv=argv, stdout="")
+            proc._timeout = True
+            return proc
+
+        with mock.patch("aweswitch.usage.os.killpg", side_effect=lambda pid, sig: killed.append(pid)) as kg, \
+             self.assertRaises(UsageError) as cm:
+            fetch_agy_usage(pathlib.Path("/acct/a"), token=self.LIVE, run=fake_run)
+        self.assertEqual(killed, [4242])
+        self.assertIn("did not answer", str(cm.exception))
+
+    def test_missing_binary_is_reported(self):
+        def fake_run(argv, **kwargs):
+            raise FileNotFoundError("agy")
+
+        with self.assertRaises(UsageError) as cm:
+            fetch_agy_usage(pathlib.Path("/acct/a"), token=self.LIVE, run=fake_run)
+        self.assertIn("not found", str(cm.exception))
+
+    def test_output_has_no_credentials(self):
+        def fake_run(argv, **kwargs):
+            return _FakePopen(argv=argv, stdout=json.dumps(AGY_PAYLOAD))
+
+        result = fetch_agy_usage(pathlib.Path("/acct/a"), token=self.LIVE, run=fake_run)
+        self.assertNotIn("access_token", json.dumps(result))
+        self.assertNotIn("refresh_token", json.dumps(result))
 
 
 if __name__ == "__main__":

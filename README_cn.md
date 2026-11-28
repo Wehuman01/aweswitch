@@ -431,8 +431,10 @@ aweswitch cxo-work                    # 用 work 帐号启动 codex
 aweswitch agy-personal                # 用 personal 帐号启动 agy
 aweswitch account sync codex work     # 把刷新过的 token 回写到配置
 aweswitch account remove codex work --purge
-aweswitch usage cxo-work              # 查看 Codex 官方帐号的配额使用情况
-aweswitch usage --all-codex           # 查看所有 Codex 官方帐号的配额使用情况
+aweswitch usage cxo-work              # 查看某个官方帐号的配额使用情况
+aweswitch usage                       # 所有 Codex 与 agy 官方帐号
+aweswitch usage --provider agy        # 只看 agy 帐号
+aweswitch usage --all-codex           # --provider codex 的别名
 ```
 
 `aweswitch add` 选 `official` 类型是同样两条路径的交互式入口：依次询问 provider、帐号名和方式（`login` 运行 OAuth 登录，`import` 读取当前 CLI 登录）。
@@ -445,7 +447,7 @@ aweswitch usage --all-codex           # 查看所有 Codex 官方帐号的配额
 - agy（Antigravity CLI）每台机器只留一个 Google 登录：macOS 上放在 Keychain，或者放在 `~/.gemini` 下的文件里。所以两个帐号需要两个 home。agy 帐号启动时把 `HOME` 指向 `~/.config/aweswitch/accounts/agy/<name>/` 下的私有目录，agy 会把登录留在那个目录的文件里，而不是共用 Keychain 那一条 — 你自己的 agy 和其它帐号都不受影响。这个 home 把你当前的 `~/.gemini` 链回来（skills、plugins、MCP 配置），而 `antigravity-cli/`（登录、会话、日志）保持帐号私有；home 里还链上 `~/.gitconfig`、`~/.ssh` 和 shell 配置，agy 照样认得你的 git 身份和密钥。`account login agy <name>` 在这个 home 里跑 agy 自己的 Google 登录，`account add agy <name>` 导入 agy 当前持有的登录（或用 `--from <path>` 导入一个登录文件）。
 - agy 帐号跑的是 agy 原版二进制，agy 自己的 system prompt 和身份标识都不变 — 变的只是登录放在哪。并行跑多个 agy 时会带上 `AGY_CLI_DISABLE_AUTO_UPDATE=true`（除非你自己设过），免得几个实例抢着更新同一个二进制。
 - 帐号只支持启动模式，不参与 `apply`。
-- `aweswitch usage <codex-帐号>` 可读取 Codex 官方帐号的配额使用情况。仅 Codex 官方帐号暴露兼容的配额 API；GLM 和 Doubao 仍只能在 dashboard 查看。基于 API key 的 Codex profile 不支持此功能。
+- `aweswitch usage <帐号>` 读取官方帐号的配额使用情况。不带名字时一次读取所有 Codex 与 agy 官方帐号（并行读取——agy 一次报告要 5–10 秒）；`--provider codex` / `--provider agy` 收窄范围，`--all-codex` 保留为 `--provider codex` 的隐藏别名。Codex 用量来自 ChatGPT usage 后端；agy 用量是 agy 自己的 `/usage` 报告，在帐号的私有 HOME 下运行——请求 Google 的是 agy 本身，aweswitch 从不碰 token。当 agy 的登录已失效（过期且无法续期）或即将续期（两分钟内）时不会运行 agy（续期失败会弹出浏览器登录），改为报告该怎么做。GLM 和 Doubao 仍只能在 dashboard 查看。基于 API key 的 Codex profile 不支持此功能。
 - 会话默认按帐号隔离：每个帐号目录各有自己的 `sessions/`，`codex resume` 只能看到该帐号录制的会话。在 `config.json` 顶层设置 `"share_sessions": true` 即可让 Codex 会话跨帐号共享：下次启动时，每个 Codex 帐号的 `sessions/` 和 `archived_sessions/` 会变成指向共享池 `~/.config/aweswitch/accounts/codex/.shared/` 的链接，已有的 rollout 文件自动迁入。之后任意帐号都能续任何会话 — `aweswitch cxo-peng resume <id>` 可以续 `cxo-heck` 录的会话 — `codex resume` 选择器也会列出所有帐号的会话（加 `--all` 可解除 cwd 过滤）。默认 Codex home 也会进池：直接运行 `codex` 或 `cx-*` api profile 录制的会话落在 `~/.codex/sessions`，下次 Codex 启动时该目录同样变成池链接，这些会话在任何帐号下都能续，池里的会话在裸 codex 下也能续。关掉开关会再次解除帐号目录和默认 home 的链接；已进入共享池的文件留在池里，因为 rollout 文件本身不带帐号身份。codex 0.16x 起 resume 选择器改读各家自己的 sqlite 库，因此开关同时会给每个帐号的 `config.toml` 写入 `sqlite_home`（指向默认 codex home）——选择器能列出所有帐号的会话靠的是这行；没有它，池里的 rollout 只能按 id 续，不会出现在列表里。Claude 帐号暂不共享。
 
 </details>
@@ -593,7 +595,7 @@ Profile name（如 `oc-glm`）作为 opencode.json 中的 provider key。模型�
 - `env` 只作用于本次启动的子进程。
 - `${VAR_NAME}` 会从当前 shell 环境变量中展开。
 - `show` 和 `config show` 会隐藏 token、key、secret、password、auth 这类敏感字段；帐号凭据 blob 整段脱敏。
-- `aweswitch usage` 仅支持读取 Codex 官方帐号的配额。GLM 和 Doubao 未开放兼容的配额 API，仍只能在 dashboard 查看。基于 API key 的 Codex profile 不支持此功能。
+- `aweswitch usage` 支持 Codex 与 agy 官方帐号。agy 用量来自 agy 自己的 `/usage` 报告——请求 Google 的是 agy 本身，aweswitch 从不碰 token——登录失效（过期无法续期或即将续期）的帐号不会被运行，而是报告该怎么做。GLM 和 Doubao 未开放兼容的配额 API，仍只能在 dashboard 查看。基于 API key 的 Codex profile 不支持此功能。
 
 ### Claude Profile
 

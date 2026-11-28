@@ -431,8 +431,10 @@ aweswitch cxo-work                    # launch codex with the "work" account
 aweswitch agy-personal                # launch agy with the "personal" account
 aweswitch account sync codex work     # copy refreshed tokens back into the config
 aweswitch account remove codex work --purge
-aweswitch usage cxo-work              # show quota usage for a Codex official account
-aweswitch usage --all-codex           # show quota usage for every Codex official account
+aweswitch usage cxo-work              # show quota usage for one official account
+aweswitch usage                       # every Codex and agy official account
+aweswitch usage --provider agy        # only agy accounts
+aweswitch usage --all-codex           # alias of --provider codex
 ```
 
 `aweswitch add` → type `official` is the interactive route to the same two flows: it asks for provider, account name, and method (`login` runs the OAuth flow, `import` reads the current CLI login).
@@ -445,7 +447,7 @@ How it works:
 - agy (the Antigravity CLI) keeps one Google sign-in per machine: in the macOS keyring, or in a file under `~/.gemini`. Two accounts therefore need two homes. An agy account launches with `HOME` pointing at a private dir under `~/.config/aweswitch/accounts/agy/<name>/`, and agy keeps its sign-in in a file there instead of the shared keyring entry — your own agy and the other accounts stay untouched. That home links your live `~/.gemini` back in (skills, plugins, MCP config) while `antigravity-cli/` — the sign-in, the conversations and the logs — stays account-local; it also links `~/.gitconfig`, `~/.ssh` and your shell setup, so agy still finds your git identity and keys. `account login agy <name>` runs agy's own Google sign-in inside that home, and `account add agy <name>` imports the sign-in agy holds right now (or `--from <path>` a sign-in file).
 - An agy account runs the stock agy binary, with agy's own system prompt and its own identity — nothing about the request changes, only where the sign-in lives. Parallel agy instances get `AGY_CLI_DISABLE_AUTO_UPDATE=true` (unless you set it yourself) so they don't update the one binary under each other.
 - Accounts are launch-only: they don't participate in `apply` mode.
-- `aweswitch usage <codex-account>` reads the Codex official account's quota usage. Only Codex official accounts expose a compatible quota API; GLM and Doubao remain dashboard-only. API-key Codex profiles are not supported.
+- `aweswitch usage <account>` reads an official account's quota usage. Without names it reads every Codex and agy official account at once (side by side, since one agy report takes 5–10 s); `--provider codex` / `--provider agy` narrows the selection, and `--all-codex` remains as a hidden alias of `--provider codex`. Codex usage comes from the ChatGPT usage backend; agy usage is agy's own `/usage` report, run under the account's private HOME — agy asks Google itself, aweswitch never touches the token. agy is not run at all when its sign-in is expired without a refresh token or due to be renewed within two minutes (a failed renewal would open a browser sign-in); those accounts report what to do instead. GLM and Doubao remain dashboard-only. API-key Codex profiles are not supported.
 - Sessions are isolated per account by default: each account dir keeps its own `sessions/`, so `codex resume` only finds sessions recorded by that account. Set `"share_sessions": true` (top level of `config.json`) to pool Codex sessions across accounts. On the next launch, each Codex account's `sessions/` and `archived_sessions/` become links into a shared pool under `~/.config/aweswitch/accounts/codex/.shared/`, and existing rollout files are migrated in automatically. Any account can then resume any session — `aweswitch cxo-peng resume <id>` works for a session recorded by `cxo-heck` — and the `codex resume` picker lists every account's sessions (use `--all` to lift the cwd filter). The default Codex home joins the pool too: sessions recorded by plain `codex` or a `cx-*` api-profile launch land in `~/.codex/sessions`, which becomes a pool link on the next Codex launch, so those sessions are resumable under every account — and pooled sessions under plain codex. Turning the flag off unlinks the accounts and the default home again; files already in the pool stay there, since rollout files carry no account identity. Since codex 0.16x the resume picker reads per-home sqlite DBs, so the flag also writes `sqlite_home` (the default codex home) into each account's `config.toml` — that is what actually makes the picker list every account's sessions; without it the pooled rollout files are resumable by id but invisible in the list. Claude accounts are not pooled yet.
 
 </details>
@@ -593,7 +595,7 @@ The key difference is that `aweswitch` avoids global config mutation. Many switc
 - `env` values only apply to the launched process.
 - `${VAR_NAME}` values are expanded from the current shell environment.
 - `show` and `config show` redact keys matching token, key, secret, password, or auth; account credential blobs are masked entirely.
-- `aweswitch usage` reads quota usage for Codex official accounts only. GLM and Doubao do not expose a compatible quota API and remain dashboard-only. API-key Codex profiles are not supported.
+- `aweswitch usage` reads quota usage for Codex and agy official accounts. agy usage is agy's own `/usage` report — agy asks Google itself, aweswitch never touches the token — and an account whose sign-in cannot work (expired without renewal, or due to be renewed) is reported with what to do instead of being run. GLM and Doubao do not expose a compatible quota API and remain dashboard-only. API-key Codex profiles are not supported.
 
 ### Claude Profiles
 

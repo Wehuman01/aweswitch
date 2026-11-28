@@ -5416,10 +5416,12 @@ class AweSwitchTests(unittest.TestCase):
 
         self.assertEqual(result.exit_code, 0)
         self.assertIn("Usage: aweswitch usage", result.output)
-        self.assertIn("--all-codex", result.output)
+        self.assertIn("--provider", result.output)
         self.assertIn("--json", result.output)
+        # --all-codex still works but is an alias now, so it is not advertised.
+        self.assertNotIn("--all-codex", result.output)
 
-    def test_usage_no_selector_shows_guidance(self):
+    def test_usage_no_selector_reads_every_provider(self):
         with tempfile.TemporaryDirectory() as tmp:
             config_file = Path(tmp) / "config.json"
             aweswitch.init_config(config_file)
@@ -5430,8 +5432,9 @@ class AweSwitchTests(unittest.TestCase):
             )
 
         self.assertEqual(result.exit_code, 0)
-        self.assertIn("No account selector given", result.output)
-        self.assertIn("--all-codex", result.output)
+        self.assertIn("No Codex or agy official accounts found", result.output)
+        self.assertIn("account login codex", result.output)
+        self.assertIn("account login agy", result.output)
 
     def test_usage_all_codex_selects_accounts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -5476,7 +5479,7 @@ class AweSwitchTests(unittest.TestCase):
             )
 
         self.assertEqual(result.exit_code, 0)
-        self.assertIn("No Codex official accounts found", result.output)
+        self.assertIn("No codex official accounts found", result.output)
 
     def test_usage_rejects_api_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -5524,6 +5527,176 @@ class AweSwitchTests(unittest.TestCase):
 
         self.assertNotEqual(result.exit_code, 0)
         self.assertIn("pass account names or --all-codex, not both", result.output)
+
+    def test_usage_rejects_unknown_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            aweswitch.init_config(config_file)
+
+            result = CliRunner().invoke(
+                aweswitch.cli, ["usage", "--provider", "claude"],
+                env={"AWESWITCH_CONFIG": str(config_file)},
+            )
+
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("unknown usage provider: claude", result.output)
+
+    def test_usage_provider_narrows_the_default_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            config_file.write_text(json.dumps({
+                "profiles": {"api": {}, "accounts": {
+                    "codex": {"cxo-a": {"auth": {"tokens": {"access_token": "a"}}}},
+                    "agy": {"ago-a": {"token": {"token": {"access_token": "t"}}}},
+                }},
+            }) + "\n")
+            mock_usage = unittest.mock.MagicMock()
+            mock_usage.UsageError = type("UsageError", (Exception,), {})
+            mock_usage.load_codex_credentials.return_value = {"access_token": "tok"}
+            mock_usage.fetch_codex_usage.return_value = {"plan": "free"}
+            mock_usage.fetch_agy_usage.return_value = {"groups": []}
+
+            with unittest.mock.patch.dict(sys.modules, {"aweswitch.usage": mock_usage}):
+                result = CliRunner().invoke(
+                    aweswitch.cli, ["usage", "--provider", "agy"],
+                    env={"AWESWITCH_CONFIG": str(config_file)},
+                )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        mock_usage.fetch_agy_usage.assert_called_once_with(
+            config_file.parent / "accounts" / "agy" / "ago-a"
+        )
+        mock_usage.fetch_codex_usage.assert_not_called()
+        self.assertIn("ago-a", result.output)
+        self.assertNotIn("cxo-a", result.output)
+
+    def test_usage_default_reads_codex_and_agy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            config_file.write_text(json.dumps({
+                "profiles": {"api": {}, "accounts": {
+                    "codex": {"cxo-a": {"auth": {"tokens": {"access_token": "a"}}}},
+                    "agy": {"ago-a": {"token": {"token": {"access_token": "t"}}}},
+                }},
+            }) + "\n")
+            mock_usage = unittest.mock.MagicMock()
+            mock_usage.UsageError = type("UsageError", (Exception,), {})
+            mock_usage.load_codex_credentials.return_value = {"access_token": "tok"}
+            mock_usage.fetch_codex_usage.return_value = {"plan": "free"}
+            mock_usage.fetch_agy_usage.return_value = {"groups": [
+                {"name": "Gemini Models", "models": "Gemini 4 Neon",
+                 "windows": {"weekly": {"used_percentage": 10, "window_minutes": 10080},
+                             "5h": {"used_percentage": 40, "window_minutes": 300}}},
+            ]}
+
+            with unittest.mock.patch.dict(sys.modules, {"aweswitch.usage": mock_usage}):
+                result = CliRunner().invoke(
+                    aweswitch.cli, ["usage"],
+                    env={"AWESWITCH_CONFIG": str(config_file)},
+                )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("cxo-a:", result.output)
+        self.assertIn("ago-a:", result.output)
+        self.assertIn("Gemini Models", result.output)
+        self.assertIn("Models:", result.output)
+        self.assertIn("Gemini 4 Neon", result.output)
+        self.assertIn("Weekly limit", result.output)
+        self.assertIn("90% left", result.output)
+        self.assertIn("60% left", result.output)
+
+    def test_usage_agy_error_does_not_abort_codex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            config_file.write_text(json.dumps({
+                "profiles": {"api": {}, "accounts": {
+                    "codex": {"cxo-a": {"auth": {"tokens": {"access_token": "a"}}}},
+                    "agy": {"ago-a": {"token": {"token": {"access_token": "t"}}}},
+                }},
+            }) + "\n")
+            mock_usage = unittest.mock.MagicMock()
+            mock_usage.UsageError = type("UsageError", (Exception,), {})
+            mock_usage.load_codex_credentials.return_value = {"access_token": "tok"}
+            mock_usage.fetch_codex_usage.return_value = {"plan": "free"}
+            mock_usage.fetch_agy_usage.side_effect = mock_usage.UsageError(
+                "agy sign-in expired. Sign in again: aweswitch account login agy ago-a"
+            )
+
+            with unittest.mock.patch.dict(sys.modules, {"aweswitch.usage": mock_usage}):
+                result = CliRunner().invoke(
+                    aweswitch.cli, ["usage"],
+                    env={"AWESWITCH_CONFIG": str(config_file)},
+                )
+
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("cxo-a:", result.output)
+        self.assertIn("ago-a: error: ", result.output)
+        self.assertIn("Sign in again", result.output)
+
+    def test_usage_json_carries_provider(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            config_file.write_text(json.dumps({
+                "profiles": {"api": {}, "accounts": {
+                    "agy": {"ago-a": {"token": {"token": {"access_token": "t"}}}},
+                }},
+            }) + "\n")
+            mock_usage = unittest.mock.MagicMock()
+            mock_usage.UsageError = type("UsageError", (Exception,), {})
+            mock_usage.fetch_agy_usage.return_value = {"groups": []}
+
+            with unittest.mock.patch.dict(sys.modules, {"aweswitch.usage": mock_usage}):
+                result = CliRunner().invoke(
+                    aweswitch.cli, ["usage", "--json"],
+                    env={"AWESWITCH_CONFIG": str(config_file)},
+                )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        payload = json.loads(result.output)
+        self.assertEqual(payload[0]["account"], "ago-a")
+        self.assertEqual(payload[0]["provider"], "agy")
+
+    def test_usage_all_codex_alias_selects_only_codex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            config_file.write_text(json.dumps({
+                "profiles": {"api": {}, "accounts": {
+                    "codex": {"cxo-a": {"auth": {"tokens": {"access_token": "a"}}}},
+                    "agy": {"ago-a": {"token": {"token": {"access_token": "t"}}}},
+                }},
+            }) + "\n")
+            mock_usage = unittest.mock.MagicMock()
+            mock_usage.UsageError = type("UsageError", (Exception,), {})
+            mock_usage.load_codex_credentials.return_value = {"access_token": "tok"}
+            mock_usage.fetch_codex_usage.return_value = {"plan": "free"}
+            mock_usage.fetch_agy_usage.return_value = {"groups": []}
+
+            with unittest.mock.patch.dict(sys.modules, {"aweswitch.usage": mock_usage}):
+                result = CliRunner().invoke(
+                    aweswitch.cli, ["usage", "--all-codex"],
+                    env={"AWESWITCH_CONFIG": str(config_file)},
+                )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        mock_usage.fetch_codex_usage.assert_called_once()
+        mock_usage.fetch_agy_usage.assert_not_called()
+
+    def test_usage_name_outside_provider_filter_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_file = Path(tmp) / "config.json"
+            config_file.write_text(json.dumps({
+                "profiles": {"api": {}, "accounts": {
+                    "agy": {"ago-a": {"token": {"token": {"access_token": "t"}}}},
+                }},
+            }) + "\n")
+
+            result = CliRunner().invoke(
+                aweswitch.cli, ["usage", "ago-a", "--provider", "codex"],
+                env={"AWESWITCH_CONFIG": str(config_file)},
+            )
+
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("outside --provider codex", result.output)
 
     def test_usage_success_renders_human_output(self):
         with tempfile.TemporaryDirectory() as tmp:

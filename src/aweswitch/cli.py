@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import concurrent.futures
 import copy
 import json
 import os
@@ -3372,7 +3373,7 @@ def _usage_reset_text(reset_ts):
     return f"resets {clock} on {target.day} {target.strftime('%b')}"
 
 
-def _render_usage_window_bar(label, window):
+def _render_usage_window_bar(label, window, indent=2):
     """Render one quota window as a labeled progress bar."""
     name = _usage_window_label(label if isinstance(label, str) else str(label), window or {})
     used = (window or {}).get("used_percentage")
@@ -3384,15 +3385,15 @@ def _render_usage_window_bar(label, window):
     reset_text = _usage_reset_text((window or {}).get("reset_unix_timestamp"))
     if reset_text:
         body += f" ({reset_text})"
-    return _usage_line(name, body)
+    return _usage_line(name, body, indent)
 
 
 def _usage_is_num(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
-def _usage_line(label, value):
-    return f"  {f'{label}:':<14} {value}"
+def _usage_line(label, value, indent=2):
+    return f"{' ' * indent}{f'{label}:':<14} {value}"
 
 
 def _usage_compact_count(value):
@@ -3515,13 +3516,40 @@ def _render_usage_visual(account_name, usage):
     return "\n".join(lines)
 
 
+def _render_agy_usage(account_name, usage):
+    """Render an agy usage payload: model groups, each with its own windows.
+
+    agy reports quota per model group (Gemini; Claude and GPT), each with
+    a weekly and a 5-hour limit. The groups share nothing, so each is
+    drawn under its own name; the models a group covers are listed once
+    under it, since which model spends which quota is not obvious.
+    """
+    lines = [f"{account_name}:"]
+    for group in usage.get("groups", []):
+        if not isinstance(group, dict):
+            continue
+        name = group.get("name")
+        lines.append(f"  {name if isinstance(name, str) and name else 'Models'}")
+        models = group.get("models")
+        if isinstance(models, str) and models:
+            lines.append(_usage_line("Models", models, 4))
+        windows = group.get("windows")
+        if isinstance(windows, dict):
+            for label, window in windows.items():
+                lines.append(_render_usage_window_bar(label, window if isinstance(window, dict) else {}, 4))
+    return "\n".join(lines)
+
+
 def _format_human_usage(account_name, usage_data):
     """Render usage data as human-readable lines.
 
     A normalized quota payload (dict with a ``windows`` mapping) is drawn as
-    labeled progress bars; any other shape falls back to the generic nested
+    labeled progress bars; an agy payload (dict with a ``groups`` list) is
+    drawn per model group; any other shape falls back to the generic nested
     renderer so unusual payloads still surface their fields.
     """
+    if isinstance(usage_data, dict) and isinstance(usage_data.get("groups"), list):
+        return _render_agy_usage(account_name, usage_data)
     if isinstance(usage_data, dict) and isinstance(usage_data.get("windows"), dict):
         return _render_usage_visual(account_name, usage_data)
     formatted = _format_usage_value(usage_data)
@@ -4420,84 +4448,142 @@ def apply_command(profiles, force, opencode, zcode, prune_raw, dry_run):
             warn_zcode_orphans(config)
 
 
-@cli.command("usage", context_settings={"help_option_names": ["-h", "--help"]})
-@click.argument("accounts", nargs=-1)
-@click.option("--all-codex", is_flag=True, help="Select every Codex official account.")
-@click.option("--json", "json_output", is_flag=True, help="Output results as JSON.")
-@click.pass_context
-def usage_command(ctx, accounts, all_codex, json_output):
-    """Show quota usage for Codex official accounts.
+USAGE_PROVIDERS = ("codex", "agy")
 
-    ACCOUNTS are one or more Codex official account names. Combine with
-    --all-codex to include every configured Codex official account.
+
+def _parse_usage_providers(raw):
+    """Parse a comma-separated provider list, or None when none was given."""
+    if not raw:
+        return None
+    providers = []
+    for item in raw.split(","):
+        name = item.strip().lower()
+        if not name:
+            continue
+        if name not in USAGE_PROVIDERS:
+            die(
+                f"unknown usage provider: {name} "
+                f"(usage reads {', '.join(USAGE_PROVIDERS)} official accounts)"
+            )
+        if name not in providers:
+            providers.append(name)
+    return providers or None
+
+
+def _collect_usage_accounts(config, names, providers):
+    """Resolve which accounts to read: by name, or every one ``providers`` covers.
+
+    Account names are unique across providers, so a name needs no provider.
+    Without names every official account of a provider that exposes usage
+    is selected, narrowed by ``providers`` when given.
     """
-    config = load_config(config_path())
-
-    if accounts and all_codex:
-        die("pass account names or --all-codex, not both")
-
-    resolved = []
-    if all_codex:
-        codex_accounts = kind_group(config, "account").get("codex", {})
-        for name in sorted(codex_accounts):
-            resolved.append((name, "codex", "account", codex_accounts[name]))
-        if not resolved:
-            click.echo(
-                "No Codex official accounts found. Add one with: "
-                "aweswitch account login codex <name>"
-            )
-            ctx.exit(0)
-    else:
-        if not accounts:
-            click.echo(
-                "No account selector given.\n"
-                "\n"
-                "Usage examples:\n"
-                "  aweswitch usage work              # show usage for one Codex official account\n"
-                "  aweswitch usage --all-codex       # show usage for every Codex official account\n"
-            )
-            ctx.exit(0)
+    accounts = kind_group(config, "account")
+    if names:
+        resolved = []
         seen = set()
-        for name in accounts:
+        for name in names:
             if name in seen:
                 continue
             seen.add(name)
             provider, kind, entry = profile_for(config, name)
             if kind != "account":
-                die(f"'{name}' is an API profile; usage reads Codex official accounts only")
-            if provider != "codex":
+                die(f"'{name}' is an API profile; usage reads official accounts only")
+            if provider not in USAGE_PROVIDERS:
                 die(
                     f"'{name}' is a {provider} official account; "
-                    "usage reads Codex official accounts only"
+                    f"usage reads {', '.join(USAGE_PROVIDERS)} official accounts only"
                 )
-            resolved.append((name, provider, kind, entry))
+            if providers and provider not in providers:
+                die(f"'{name}' is a {provider} account, outside --provider {','.join(providers)}")
+            resolved.append((name, provider, entry))
+        return resolved
+
+    resolved = []
+    for provider in USAGE_PROVIDERS:
+        if providers and provider not in providers:
+            continue
+        for name in sorted(accounts.get(provider, {})):
+            resolved.append((name, provider, accounts[provider][name]))
+    return resolved
+
+
+def _fetch_usage_one(usage_mod, name, provider, entry, account_root):
+    """Read one account's usage: (name, provider, usage) or (name, provider, error text)."""
+    try:
+        if provider == "codex":
+            blob = entry.get(ACCOUNT_BLOB_KEY["codex"], {})
+            runtime_path = account_root / "codex" / name / ACCOUNT_CRED_FILENAME["codex"]
+            credentials = usage_mod.load_codex_credentials(runtime_path, blob)
+            usage_data = usage_mod.fetch_codex_usage(credentials)
+        else:
+            usage_data = usage_mod.fetch_agy_usage(account_root / "agy" / name)
+        return name, provider, usage_data
+    except usage_mod.UsageError as exc:
+        return name, provider, str(exc)
+    except Exception:
+        return name, provider, "Unexpected error fetching quota data."
+
+
+@cli.command("usage", context_settings={"help_option_names": ["-h", "--help"]})
+@click.argument("accounts", nargs=-1)
+@click.option("--provider", "providers_raw", default=None, metavar="PROVIDER[,PROVIDER]",
+              help="Only these providers' accounts: codex, agy. Applies when no ACCOUNTS are given.")
+@click.option("--all-codex", is_flag=True, hidden=True,
+              help="Alias of --provider codex.")
+@click.option("--json", "json_output", is_flag=True, help="Output results as JSON.")
+@click.pass_context
+def usage_command(ctx, accounts, providers_raw, all_codex, json_output):
+    """Show quota usage for official accounts (Codex and agy).
+
+    ACCOUNTS are one or more official account names. Without names, every
+    Codex and agy official account is read; --provider narrows that.
+    """
+    if all_codex:
+        if providers_raw:
+            die("pass --provider or --all-codex, not both")
+        if accounts:
+            die("pass account names or --all-codex, not both")
+        providers_raw = "codex"
+    providers = _parse_usage_providers(providers_raw)
+    config = load_config(config_path())
+    resolved = _collect_usage_accounts(config, accounts, providers)
 
     if not resolved:
-        click.echo("No Codex official accounts selected.")
+        if accounts:
+            click.echo("No official accounts selected.")
+        else:
+            scope = " and ".join(providers) if providers else "Codex or agy"
+            click.echo(
+                f"No {scope} official accounts found. Add one with:\n"
+                "  aweswitch account login codex <name>\n"
+                "  aweswitch account login agy <name>"
+            )
         ctx.exit(0)
 
     usage_mod = _get_usage_module()
+    account_root = accounts_root()
     results = []
     any_failed = False
 
-    for name, provider, kind, entry in resolved:
-        blob = entry.get(ACCOUNT_BLOB_KEY["codex"], {})
-        runtime_path = account_dir("codex", name) / ACCOUNT_CRED_FILENAME["codex"]
-        try:
-            credentials = usage_mod.load_codex_credentials(runtime_path, blob)
-            usage_data = usage_mod.fetch_codex_usage(credentials)
-            results.append({"account": name, "usage": usage_data})
-        except usage_mod.UsageError as exc:
-            results.append({"account": name, "error": str(exc)})
-            any_failed = True
-        except Exception:
-            results.append({"account": name, "error": "Unexpected error fetching quota data."})
-            any_failed = True
+    # One agy report takes 5-10 s (agy asks Google about a dozen times), so
+    # accounts are read side by side rather than one after the other.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(_fetch_usage_one, usage_mod, name, provider, entry, account_root)
+            for name, provider, entry in resolved
+        ]
+        for future in futures:
+            name, provider, usage_or_error = future.result()
+            if isinstance(usage_or_error, str):
+                results.append({"account": name, "provider": provider, "error": usage_or_error})
+                any_failed = True
+            else:
+                results.append({"account": name, "provider": provider, "usage": usage_or_error})
 
     if json_output:
         output = []
         for item in results:
-            obj = {"account": item["account"]}
+            obj = {"account": item["account"], "provider": item["provider"]}
             if "error" in item:
                 obj["error"] = item["error"]
             else:

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+`aweswitch usage` now reads agy official accounts alongside Codex ones, and the selection is one mechanism instead of a flag per provider: no names reads every Codex and agy account (side by side, since one agy report takes 5–10 s), `--provider codex` / `--provider agy` narrows it, and `--all-codex` stays as a hidden alias. agy's numbers are agy's own `/usage` report, run under the account's private HOME (`agy --output-format json -p /usage`), so the request to Google is the stock CLI's and aweswitch never touches the token. Human output draws each model group with its windows — and the models the group covers, since agy lists different models per account — reusing the same progress bars as Codex. Two guards keep the report honest: a group never used reports `1970-01-01` as its reset time, which is dropped rather than shown; and agy is not run at all when its sign-in is expired without a refresh token or due to be renewed within two minutes, because a renewal that fails there opens a Google sign-in in the browser — the account reports what to do instead. The read runs agy in a session of its own, so a timed-out report takes the background updater agy forked with it. Example output:
+
+```
+agy-qq:
+  Gemini Models
+    Models:        Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, …
+    Weekly limit:  [ ██████████████████░░ ] 88% left (resets 15:24 on 5 Dec)
+    5h limit:      [ ███████████░░░░░░░░░ ] 55% left (resets 20:24)
+  Claude and GPT models
+    Models:        Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B
+    Weekly limit:  [ ████████████████████ ] 100% left
+    5h limit:      [ ████████████████████ ] 100% left
+```
+
 agy (the Antigigravity CLI) joins the official accounts. agy keeps one Google sign-in per machine — in the macOS keyring, or in a file under `~/.gemini` — so two accounts need two homes: an agy account launches with `HOME` pointing at a private dir under `~/.config/aweswitch/accounts/agy/<name>/`, and agy keeps its sign-in in a file there instead of the shared keyring entry. Your own agy and the other accounts stay untouched. That home links your live `~/.gemini` back in (skills, plugins, MCP config) while `antigravity-cli/` — the sign-in, the conversations and the logs — stays account-local; it also links `~/.gitconfig`, `~/.ssh` and your shell setup, so agy still finds your git identity and keys. `account login agy <name>` runs agy's own Google sign-in inside that home, `account add agy <name>` imports the sign-in agy holds right now (or `--from <path>` a sign-in file).
 
 Two codex-side fixes. `apply` no longer destroys a `model_catalog_url` set on the `[model_providers.custom]` table: codex only learns custom context windows (e.g. glm-5.3 = 1M) from that HTTP catalog, and every apply used to rewrite the whole table, silently reverting third-party models to the default 272K window — the URL is now carried over. And `share_sessions` covers the resume list, not just rollout files: since codex 0.16x the `codex resume` picker reads per-home sqlite DBs (`state_5.sqlite` / `thread_history_1.sqlite`), so pooling only `sessions/` left each account blind to the others' sessions. With the flag on, each account's `config.toml` now gets `sqlite_home` pointing at the default home, putting every account on the DB that already indexes every pooled rollout; a hand-set `sqlite_home` pointing elsewhere is replaced, and turning the flag off removes it again.
