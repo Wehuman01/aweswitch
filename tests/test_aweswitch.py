@@ -4149,6 +4149,48 @@ class AweSwitchTests(unittest.TestCase):
                 # Already linked: relinking is quiet.
                 self.assertEqual(aweswitch.sync_account_session_dirs("codex", d1, config), [])
 
+    def test_share_sessions_points_account_config_at_shared_sqlite_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_config = Path(tmp) / "codex-config.toml"
+            codex_config.write_text('model = "gpt-5.2-codex"\n\n[mcp_servers.x]\ncommand = "y"\n')
+            shared_home = Path(tmp) / "default-home"
+            env = {"AWESWITCH_CONFIG": str(Path(tmp) / "config.json"),
+                   "CODEX_CONFIG": str(codex_config),
+                   "CODEX_HOME": str(shared_home)}
+            with unittest.mock.patch.dict(os.environ, env):
+                config = {"share_sessions": True}
+                d = aweswitch.ensure_account_dir("codex", "cxo-a", {})
+
+                notes = aweswitch.sync_account_session_dirs("codex", d, config)
+                self.assertIn("sqlite_home", "\n".join(notes))
+
+                text = (d / "config.toml").read_text()
+                self.assertIn(f'sqlite_home = "{shared_home}"', text)
+                # key lands in the header zone, before the first table
+                self.assertLess(text.index("sqlite_home"), text.index("[mcp_servers"))
+                # already correct: relinking is quiet
+                self.assertEqual(aweswitch.sync_account_session_dirs("codex", d, config), [])
+
+    def test_share_sessions_off_removes_shared_sqlite_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_config = Path(tmp) / "codex-config.toml"
+            codex_config.write_text('model = "gpt-5.2-codex"\n')
+            shared_home = Path(tmp) / "default-home"
+            env = {"AWESWITCH_CONFIG": str(Path(tmp) / "config.json"),
+                   "CODEX_CONFIG": str(codex_config),
+                   "CODEX_HOME": str(shared_home)}
+            with unittest.mock.patch.dict(os.environ, env):
+                d = aweswitch.ensure_account_dir("codex", "cxo-a", {})
+                aweswitch.sync_account_session_dirs("codex", d, {"share_sessions": True})
+
+                notes = aweswitch.sync_account_session_dirs("codex", d, {"share_sessions": False})
+                self.assertTrue(any("removed sqlite_home" in n for n in notes))
+
+                text = (d / "config.toml").read_text()
+                self.assertNotIn("sqlite_home", text)
+                # the rest of the seeded config survives
+                self.assertIn('model = "gpt-5.2-codex"', text)
+
     def test_share_sessions_migrates_existing_rollout_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {"AWESWITCH_CONFIG": str(Path(tmp) / "config.json")}
@@ -4593,6 +4635,25 @@ class AweSwitchTests(unittest.TestCase):
             self.assertNotIn("[model_providers.custom.sub]", text)
             self.assertIn('base_url = "https://zhipu.com/v1"', text)
             # exactly one custom table
+            self.assertEqual(text.count("[model_providers.custom]"), 1)
+
+    def test_write_codex_config_preserves_model_catalog_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text(
+                'model = "glm-5.3"\n'
+                '\n'
+                '[model_providers.custom]\n'
+                'name = "custom"\n'
+                'base_url = "https://old.com/v1"\n'
+                'model_catalog_url = "http://127.0.0.1:8973/models.json"\n'
+            )
+
+            aweswitch.write_codex_config(path, "https://zhipu.com/v1", "GLM_KEY", "glm-5.3")
+
+            text = path.read_text()
+            self.assertIn('model_catalog_url = "http://127.0.0.1:8973/models.json"', text)
+            self.assertNotIn("old.com", text)
             self.assertEqual(text.count("[model_providers.custom]"), 1)
 
     def test_write_codex_config_without_model_leaves_existing_model(self):

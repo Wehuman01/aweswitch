@@ -2082,7 +2082,10 @@ def write_codex_config(path, base_url, env_key, model=None):
     top-level model / model_provider / disable_response_storage assignments
     are updated in the header zone and the [model_providers.custom] table
     (including subtables) is removed and re-appended; everything else
-    (mcp_servers, projects, ...) is preserved verbatim.
+    (mcp_servers, projects, ...) is preserved verbatim. A model_catalog_url
+    set on the old custom table is carried over: codex only learns custom
+    context windows (e.g. glm-5.3 = 1M) from that HTTP catalog, so losing it
+    silently reverts third-party models to the default 272K window.
     """
     path = Path(path)
     top_keys = {
@@ -2107,15 +2110,21 @@ def write_codex_config(path, base_url, env_key, model=None):
     headers = _codex_header_mask(lines)
 
     # Drop the previous [model_providers.custom] block (header through any
-    # subtables, stopping at the next unrelated table header).
-    kept, skipping_custom = [], False
+    # subtables, stopping at the next unrelated table header), but keep its
+    # model_catalog_url — it points at a catalog service codex needs at
+    # startup and aweswitch does not manage.
+    kept, skipping_custom, catalog_url = [], False, None
     for line, is_header in zip(lines, headers):
         if is_header:
             skipping_custom = bool(CODEX_CUSTOM_TABLE_RE.match(line))
             if skipping_custom:
                 continue
-        if not skipping_custom:
-            kept.append(line)
+        if skipping_custom:
+            catalog_match = re.match(r'\s*model_catalog_url\s*=\s*"([^"]*)"', line)
+            if catalog_match:
+                catalog_url = catalog_match.group(1)
+            continue
+        kept.append(line)
     headers = _codex_header_mask(kept)
 
     # Update the top-level assignments inside the header zone; collect the
@@ -2143,6 +2152,8 @@ def write_codex_config(path, base_url, env_key, model=None):
     text = "".join(result)
     if not text.endswith("\n"):
         text += "\n"
+    if catalog_url:
+        table += f'model_catalog_url = "{catalog_url}"\n'
     path.write_text(text + "\n" + table)
 
 
@@ -2541,6 +2552,8 @@ def ensure_account_dir(provider, name, blob, force=False):
 
 CODEX_SESSION_SUBDIRS = ("sessions", "archived_sessions")
 
+CODEX_SQLITE_HOME_KEY = "sqlite_home"
+
 
 def share_sessions_enabled(config):
     value = config.get("share_sessions", False)
@@ -2674,7 +2687,10 @@ def sync_account_session_dirs(provider, account_home, config):
     pool, so a session recorded by one account can be resumed under another —
     rollout files carry no account identity, and codex hardcodes its session
     location to $CODEX_HOME/sessions, so a filesystem link is the only way to
-    share. Claude accounts are left isolated for now (their session layout is
+    share. Codex 0.16x additionally keeps the resume list in per-home sqlite
+    DBs, so the account's config.toml gets a sqlite_home pointing at the
+    default home — without it the picker only shows that home's own sessions.
+    Claude accounts are left isolated for now (their session layout is
     not verified). Returns notes for the caller to print.
     """
     if provider != "codex":
@@ -2684,7 +2700,55 @@ def sync_account_session_dirs(provider, account_home, config):
     notes = []
     for subdir in CODEX_SESSION_SUBDIRS:
         notes += _sync_session_dir_to_pool(account_home, subdir, pool, enabled, account_home)
+    notes += sync_account_sqlite_home(account_home, enabled)
     return notes
+
+
+def sync_account_sqlite_home(account_home, enabled):
+    """Keep an account's codex sqlite home pointed at the shared one.
+
+    Since codex 0.16x the resume list (threads table + paginated history)
+    lives in $CODEX_HOME sqlite DBs, so sharing only the sessions/ rollout
+    dir leaves each account's picker blind to the other homes' sessions.
+    `sqlite_home` relocates those DBs; pointing it at the default home puts
+    every account on the DB that already indexes every pooled rollout.
+    Only a value equal to the shared home is written or removed — a
+    hand-set sqlite_home pointing elsewhere wins. Returns notes.
+    """
+    config_path = Path(account_home) / "config.toml"
+    if not config_path.exists():
+        return []
+    shared = str(codex_default_home())
+    key_re = re.compile(rf"^\s*{CODEX_SQLITE_HOME_KEY}\s*=")
+    lines = config_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    headers = _codex_header_mask(lines)
+    kept, changed, found, value = [], False, False, None
+    for line, is_header in zip(lines, headers):
+        if not is_header and not found and key_re.match(line):
+            found = True
+            value = line.split("=", 1)[1].strip().strip("\"'")
+            if value == shared and enabled:
+                kept.append(line)
+            else:
+                changed = True
+            continue
+        kept.append(line)
+    if enabled and value != shared:
+        insert_at = len(kept)
+        for i, is_header in enumerate(_codex_header_mask(kept)):
+            if is_header:
+                insert_at = i
+                break
+        kept[insert_at:insert_at] = [f'{CODEX_SQLITE_HOME_KEY} = "{shared}"\n']
+        changed = True
+    if not changed:
+        return []
+    config_path.write_text("".join(kept), encoding="utf-8")
+    if not enabled:
+        return ["removed sqlite_home (session sharing is off)"]
+    if found:
+        return [f"replaced sqlite_home {value} -> {shared} (session sharing is on)"]
+    return [f"sqlite_home = {shared} (resume list shared with the default codex home)"]
 
 
 def codex_default_home():
